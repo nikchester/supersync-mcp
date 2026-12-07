@@ -97,16 +97,19 @@ function verifyPassword(password:string,stored:NonNullable<ReturnType<typeof par
 // resolution cannot swap in a private address.
 const privateRanges=new BlockList();
 for(const [net,bits] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.168.0.0',16],['198.18.0.0',15],['224.0.0.0',3]] as const)privateRanges.addSubnet(net,bits,'ipv4');
-for(const [net,bits] of [['::',127],['fc00::',7],['fe80::',10],['ff00::',8],['64:ff9b::',96],['2001:db8::',32]] as const)privateRanges.addSubnet(net,bits,'ipv6');
+// ::/96 covers ::, ::1, and IPv4-compatible ::a.b.c.d; fec0::/10 is the old
+// site-local range. For IPv4-mapped ::ffff:a.b.c.d (in either notation) the
+// BlockList applies the IPv4 ranges itself.
+for(const [net,bits] of [['::',96],['fc00::',7],['fe80::',10],['fec0::',10],['ff00::',8],['64:ff9b::',96],['2001:db8::',32]] as const)privateRanges.addSubnet(net,bits,'ipv6');
 export function publicAddress(address:string){
  const family=isIP(address);
  if(!family)return false;
- const mapped=/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
- if(mapped)return !privateRanges.check(mapped[1],'ipv4');
  return !privateRanges.check(address,family===6?'ipv6':'ipv4');
 }
-function publicLookup(host:string,options:any,callback:(...args:any[])=>void){
- lookup(host,{all:true},(error,addresses)=>{
+type Resolver=(host:string,options:{all:true},callback:(error:NodeJS.ErrnoException|null,addresses:{address:string;family:number}[])=>void)=>void;
+// A socket lookup that drops private addresses from what DNS returned.
+export function publicLookup(resolve:Resolver=lookup as Resolver){
+ return (host:string,options:any,callback:(...args:any[])=>void)=>resolve(host,{all:true},(error,addresses)=>{
   if(error)return callback(error);
   const usable=addresses.filter(item=>publicAddress(item.address));
   if(!usable.length)return callback(Object.assign(new Error('METADATA_ADDRESS_PRIVATE'),{code:'EACCES'}));
@@ -114,14 +117,18 @@ function publicLookup(host:string,options:any,callback:(...args:any[])=>void){
   callback(null,usable[0].address,usable[0].family);
  });
 }
-export function fetchMetadataDocument(url:string):Promise<unknown>{
+// idleMs is the longest silence, deadlineMs the whole fetch, so a server that
+// trickles a byte at a time cannot hold the authorize request open.
+export function fetchMetadataDocument(url:string,options:{idleMs?:number;deadlineMs?:number;lookup?:ReturnType<typeof publicLookup>}={}):Promise<unknown>{
  return new Promise((resolve,reject)=>{
-  const request=httpsRequest(url,{method:'GET',lookup:publicLookup as any,headers:{Accept:'application/json'},timeout:5000},res=>{
+  const request=httpsRequest(url,{method:'GET',lookup:(options.lookup??publicLookup()) as any,headers:{Accept:'application/json'},timeout:options.idleMs??5000},res=>{
    if(res.statusCode!==200){res.resume();return reject(new Error('METADATA_STATUS'));}
    const chunks:Buffer[]=[];let size=0;
    res.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>METADATA_MAX){request.destroy();reject(new Error('METADATA_TOO_LARGE'));}else chunks.push(chunk);});
    res.on('end',()=>{try{resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));}catch{reject(new Error('METADATA_INVALID'));}});
   });
+  const deadline=setTimeout(()=>request.destroy(new Error('METADATA_TIMEOUT')),options.deadlineMs??10_000);
+  request.on('close',()=>clearTimeout(deadline));
   request.on('timeout',()=>request.destroy(new Error('METADATA_TIMEOUT')));
   request.on('error',reject);
   request.end();
@@ -134,7 +141,7 @@ function isMetadataUrl(value:string){
 }
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!));
 const clean=(value:unknown,max:number)=>typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,'').slice(0,max):'';
-type Pending={clientId:string;clientName:string;redirectUris:string[];redirectUri:string;state:string|undefined;challenge:string;scope:string;expires:number};
+type Pending={clientId:string;kind:'dcr'|'cimd';clientName:string;redirectUris:string[];redirectUri:string;state:string|undefined;challenge:string;scope:string;expires:number;tried:boolean};
 type ClientInfo={clientId:string;name:string;redirectUris:string[];kind:'dcr'|'cimd'};
 export type OAuthOptions={
  config:OAuthConfig;
@@ -240,9 +247,16 @@ export function createOAuth(options:OAuthOptions){
   if(get('code_challenge_method')!=='S256'||!challenge||!/^[A-Za-z0-9_-]{43}$/.test(challenge))return fail('invalid_request','PKCE with S256 is required');
   if(!resourceMatches(get('resource')))return fail('invalid_target','unknown resource');
   for(const [id,entry] of pending)if(entry.expires<=now())pending.delete(id);
-  if(pending.size>=MAX_PENDING)pending.delete(pending.keys().next().value!);
+  // When full, the oldest request goes, but one that already got a password
+  // stays while any other is left: the owner is typing in it. Only a wrong
+  // password marks it, and those are capped by the lock.
+  if(pending.size>=MAX_PENDING){
+   let victim:string|undefined;
+   for(const [key,item] of pending)if(!item.tried){victim=key;break;}
+   pending.delete(victim??pending.keys().next().value!);
+  }
   const id=randomBytes(24).toString('base64url');
-  const entry:Pending={clientId,clientName:client.name,redirectUris:client.redirectUris,redirectUri,state,challenge,scope:SCOPE,expires:now()+PENDING_TTL_MS};
+  const entry:Pending={clientId,kind:client.kind,clientName:client.name,redirectUris:client.redirectUris,redirectUri,state,challenge,scope:SCOPE,expires:now()+PENDING_TTL_MS,tried:false};
   pending.set(id,entry);
   consent(res,200,id,entry);
  }
@@ -289,14 +303,16 @@ export function createOAuth(options:OAuthOptions){
   if(!correct){
    const nowLocked=password.hit('owner');
    log('oauth_login_failed',nowLocked?{locked:true,minutes:PASSWORD_BLOCK_MS/60_000}:{});
+   entry.tried=true;
    if(nowLocked){pending.delete(id);return page(res,429,'Too many attempts',`<p>Sign-in is locked for ${PASSWORD_BLOCK_MS/60_000} minutes.</p>`);}
    return consent(res,401,id,entry,`Wrong password. ${password.remaining('owner')} attempts left.`);
   }
   if(pending.get(id)!==entry)return page(res,400,'Request expired','<p>Start again from the app.</p>');
   pending.delete(id);
   const known=store.getClient(entry.clientId);
-  const client=known?.kind==='dcr'?known:store.upsertCimdClient(entry.clientId,entry.clientName,entry.redirectUris);
-  if(!client||!client.enabled){log('oauth_rejected',{reason:'client_disabled'});return redirect(res,entry.redirectUri,{error:'access_denied',state:entry.state});}
+  // A registration can be pushed out while the form is open; it must not come back as a metadata client.
+  const client=entry.kind==='dcr'?(known?.kind==='dcr'?known:null):store.upsertCimdClient(entry.clientId,entry.clientName,entry.redirectUris);
+  if(!client||!client.enabled){log('oauth_rejected',{reason:client?'client_disabled':'client_missing'});return redirect(res,entry.redirectUri,{error:'access_denied',state:entry.state});}
   const code=store.createCode({clientId:entry.clientId,redirectUri:entry.redirectUri,challenge:entry.challenge,scope:entry.scope});
   log('oauth_authorized',{clientId:client.id});
   redirect(res,entry.redirectUri,{code,state:entry.state});
@@ -338,9 +354,7 @@ export function createOAuth(options:OAuthOptions){
   const grants=Array.isArray(body.grant_types)?body.grant_types:['authorization_code','refresh_token'];
   if(!grants.every(value=>value==='authorization_code'||value==='refresh_token'))return json(res,400,{error:'invalid_client_metadata',error_description:'unsupported grant_types'});
   const name=clean(body.client_name,100)||'Unnamed app';
-  let client;
-  try{client=store.registerClient(name,uris as string[]);}
-  catch{log('oauth_rejected',{reason:'register_full'});return json(res,503,{error:'temporarily_unavailable'},{'Retry-After':'3600'});}
+  const client=store.registerClient(name,uris as string[]);
   log('oauth_registered',{clientId:client.id});
   // Every client is public: the server answers with method none whatever was asked (RFC 7591 §3.2.1).
   json(res,201,{client_id:client.clientId,client_id_issued_at:Math.floor(client.createdAt/1000),client_name:client.name,redirect_uris:client.redirectUris,grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'});
