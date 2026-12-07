@@ -48,7 +48,7 @@ function readClientsFile(path:string){
  return parseClients(input);
 }
 function signature(path:string){
- try{const stat=statSync(path);return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;}
+ try{const stat=statSync(path);return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.mode}`;}
  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 'missing';throw error;}
 }
 export type RegistryOptions={
@@ -58,8 +58,8 @@ export type RegistryOptions={
  checkIntervalMs?:number;
  now?:()=>number;
 };
-// Reads the clients file at startup and again when its inode, size, or mtime
-// changes, checked at most once per interval on the request path. A startup
+// Reads the clients file at startup and again when its inode, size, mode,
+// mtime, or ctime changes (ctime and mode catch a lone chmod), checked at most once per interval on the request path. A startup
 // error stops the process. A later broken file rejects every key until it is
 // fixed, so a typo cannot keep a revoked key working.
 export function createClientRegistry(options:RegistryOptions){

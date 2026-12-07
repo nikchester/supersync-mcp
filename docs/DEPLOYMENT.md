@@ -33,13 +33,13 @@ printf %s "$key" | sha256sum | cut -d' ' -f1   # keySha256 for clients.json
 printf '%s\n' "$key"                           # give this to the client
 ```
 
-Hash the key without a trailing newline. The server does not need the key itself, so do not keep it under `secrets/`. Every entry is compared in constant time on each request.
+Use a random key of at least 32 bytes, as above; the server cannot check the length of a key it only knows by hash. Hash the key without a trailing newline. The server does not need the key itself, so do not keep it under `secrets/`. Every entry is compared in constant time on each request.
 
-The server checks the file's inode, size, and mtime at most every 5 seconds and reloads it when one changes. Adding a client, revoking one (`enabled:false` or removing the entry), or changing `write` needs no restart and does not repeat the startup replay. Replace the file atomically (write a temporary file in `secrets/`, then rename it). Compose mounts the whole `secrets/` directory for this reason: a bind mount of the single file would keep showing the old inode.
+The server checks the file's inode, size, mode, mtime, and ctime at most every 5 seconds and reloads it when one changes, so a `chmod` alone is also noticed. Adding a client, revoking one (`enabled:false` or removing the entry), or changing `write` needs no restart and does not repeat the startup replay. Replace the file atomically (write a temporary file in `secrets/`, then rename it). Compose mounts the whole `secrets/` directory for this reason: a bind mount of the single file would keep showing the old inode.
 
 A file that is unreadable, readable by group or other, or invalid at startup stops the process. If it becomes invalid later, every key is refused until it is fixed, and the log shows `clients_reload_failed` with the reason. A broken edit cannot leave a revoked key working.
 
-Without `secrets/clients.json`, the server uses `secrets/access.key` (or `ACCESS_KEY`) as one client named `default`. Its writes follow `MCP_ALLOW_WRITES` alone, as before. While `clients.json` exists, `access.key` is not accepted.
+Without `secrets/clients.json`, the server uses `secrets/access.key` (or `ACCESS_KEY`) as one client named `default`. Its writes follow `MCP_ALLOW_WRITES` alone, as before. While `clients.json` exists, `access.key` is ignored without a warning: add its client to `clients.json` before creating the file.
 
 ## Limits
 

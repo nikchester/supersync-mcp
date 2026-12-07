@@ -70,8 +70,12 @@ test('registry reloads the clients file without a restart and falls back to acce
   assert.equal(JSON.stringify(warn.mock.calls.map(c=>c.arguments)).includes('CLIENTS_CONFIG_INVALID'),true);
   write({clients:[{id:'paperclip',keySha256:sha(READER)}]},0o644);
   time=20_000;assert.equal(registry.match(READER).ok,false,'a readable file is refused');
+  chmodSync(path,0o600);
+  time=25_000;assert.equal(registry.match(READER).ok,true,'a lone chmod is noticed');
+  chmodSync(path,0o640);
+  time=30_000;assert.equal(registry.match(READER).ok,false,'a lone chmod to group-readable is noticed');
   rmSync(path);
-  time=25_000;assert.equal(registry.match(LEGACY).ok,true);
+  time=35_000;assert.equal(registry.match(LEGACY).ok,true);
   write({clients:[{id:'paperclip',keySha256:sha(READER)}]},0o644);
   assert.throws(()=>createClientRegistry({path,legacyKey:()=>LEGACY}),/CLIENTS_FILE_PERMISSIONS/);
   assert.throws(()=>createClientRegistry({path:join(dir,'missing.json'),legacyKey:()=>{throw new Error('ACCESS_KEY_NOT_CONFIGURED');}}),/ACCESS_KEY_NOT_CONFIGURED/);
