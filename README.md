@@ -4,7 +4,7 @@ A Docker bridge for one encrypted [Super Productivity](https://super-productivit
 
 This tree adapts the MIT-licensed project [yamichi77/supersync-mcp](https://github.com/yamichi77/supersync-mcp) at commit `6eec7c2c69e3741c11745b8a8dd34ca063d78f43`. That commit is recorded in [docs/bridge-upstream.json](docs/bridge-upstream.json). The MIT notice is [LICENSE](LICENSE). Third-party Super Productivity code is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-One process serves one bearer key and one SuperSync account. Reads are available by default. Write tools are registered only when `MCP_ALLOW_WRITES=true`.
+One process serves one SuperSync account. Each client has its own revocable bearer key, listed by hash in `secrets/clients.json`; without that file the single `secrets/access.key` is used. Reads are available by default. Write tools are registered only when `MCP_ALLOW_WRITES=true` and the client has `write:true`.
 
 ## Tools
 
@@ -104,13 +104,18 @@ docker compose up -d mcp
 | `MCP_BIND_ADDRESS`, `MCP_HOST_PORT` | Host interface and port published by Docker. Default `127.0.0.1:1901`. |
 | `LISTEN_HOST`, `PORT` | Address and port inside the container. Default `0.0.0.0:1901`. Leave `LISTEN_HOST` at `0.0.0.0` when Docker publishes the port. |
 | `ALLOWED_HOSTS` | `Host` values accepted for DNS-rebinding protection. `127.0.0.1` and `localhost` are always included. |
-| `MCP_ALLOW_WRITES` | Default `false`. Write tools are registered only when this is `true`. |
+| `ALLOWED_ORIGINS` | Browser origins allowed to call `/mcp`, comma-separated. A request with another `Origin` gets `403`. Requests without `Origin` pass. Default empty. |
+| `MCP_ALLOW_WRITES` | Default `false`. Write tools are registered only when this is `true` and the client has `write:true`. |
 | `TZ` | Timezone for calendar days. Default `Europe/Brussels`. |
 | `DAY_START_HOUR` | Fallback hour for `time_by_day` and `worklog_report` when the account has no start-of-next-day setting. Default `4`. It does not move stored day keys and does not override an account setting. |
 | `CHANGE_LOG_PATH` | Append-only write log. Default `data/changes/changes.jsonl`. The path must stay under `data/changes/`. |
 | `CHANGE_LOG_MAX_BYTES` | Cap for the current log file. Default 1 MiB. The previous file is kept as `.1`. |
-| `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_MS` | Per-client-address limit. Default 120 requests per 60 seconds. |
-| `secrets/access.key` | Bearer key, mode `0600`. A trailing newline is ignored. `ACCESS_KEY` is accepted when the file is absent. |
+| `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_MS` | Per-client limit after a valid key. Default 120 requests per 60 seconds. |
+| `RATE_LIMIT_ADDRESS_MAX` | Per-address limit for requests without a valid key. Default 60 per window. |
+| `AUTH_FAILURE_MAX`, `AUTH_BLOCK_MS` | Wrong keys from one address per window before that address is blocked, and for how long. Default 10, then 15 minutes. |
+| `secrets/clients.json` | Client ids, SHA-256 of each key, `write`, `enabled`. Mode `0600`. Reloaded without a restart. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#client-keys). |
+| `secrets/access.key` | Single bearer key used as client `default` when `clients.json` is absent. Mode `0600`. A trailing newline is ignored. `ACCESS_KEY` is accepted when the file is absent. |
+| `secrets/proxy.token` | Optional shared secret of a trusted reverse proxy. Only with it is `X-Forwarded-For` used for limits. |
 | `secrets/supersync.json` | SuperSync URL, access token, and encryption password. Mode `0600`. |
 | `secrets/accounts.json` | The single local account id, credential path, and data directory. |
 
@@ -127,14 +132,14 @@ http://127.0.0.1:1901/mcp
 ```http
 POST /mcp HTTP/1.1
 Host: 127.0.0.1:1901
-Authorization: Bearer <key from secrets/access.key>
+Authorization: Bearer <client key>
 Content-Type: application/json
 Accept: application/json, text/event-stream
 ```
 
-A wrong or missing key returns `401`. A `Host` value outside `ALLOWED_HOSTS` returns `403`. Too many requests from one client address return `429`. A proxy on this machine presents its clients as `127.0.0.1`, so they share one rate-limit bucket.
+A wrong, missing, or disabled key returns `401`. A `Host` value outside `ALLOWED_HOSTS` or an `Origin` outside `ALLOWED_ORIGINS` returns `403`. Too many requests from one client, too many unauthenticated requests from one address, or repeated wrong keys from one address return `429`. A proxy on this machine presents its clients as `127.0.0.1`, so they share the address counters unless it is set up as a trusted proxy. Details are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-With writes left off, `tools/list` returns the 15 read tools, including `list_changes`. Set `MCP_ALLOW_WRITES=true` and recreate the container to register the write tools.
+With writes left off, `tools/list` returns the 15 read tools, including `list_changes`. Set `MCP_ALLOW_WRITES=true`, recreate the container, and give the client `write:true` in `secrets/clients.json` to register the write tools for that client.
 
 ## Cloudflare Tunnel
 
@@ -151,7 +156,7 @@ POST /mcp HTTP/1.1
 Host: mcp.example.com
 CF-Access-Client-Id: <service token client id>
 CF-Access-Client-Secret: <service token secret>
-Authorization: Bearer <key from secrets/access.key>
+Authorization: Bearer <client key>
 Content-Type: application/json
 Accept: application/json, text/event-stream
 ```

@@ -7,9 +7,10 @@ import {request as httpRequest} from 'node:http';
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import {bearerMatches} from '../src/auth.js';
-import {loadAccessKey,type ServerConfig} from '../src/config.js';
+import {loadAccessKey,loadProxyToken,type ServerConfig} from '../src/config.js';
 import {parseAccounts} from '../src/accounts.js';
 import {createHttpServer,type Runtime} from '../src/http.js';
+import {defaultClient,staticClients} from '../src/clients.js';
 
 const KEY='test-access-key-0123456789abcdef';
 
@@ -35,19 +36,22 @@ test('access key is read from a private file or the environment and rejects a sh
   assert.equal(loadAccessKey({ACCESS_KEY:KEY},join(dir,'missing.key')),KEY);
   assert.throws(()=>loadAccessKey({},join(dir,'missing.key')),/ACCESS_KEY_NOT_CONFIGURED/);
   assert.throws(()=>loadAccessKey({ACCESS_KEY:'too-short'},join(dir,'missing.key')),/ACCESS_KEY_TOO_SHORT/);
+  assert.equal(loadProxyToken({},join(dir,'missing.token')),undefined);
+  assert.equal(loadProxyToken({PROXY_TOKEN:KEY},join(dir,'missing.token')),KEY);
+  assert.throws(()=>loadProxyToken({PROXY_TOKEN:'too-short'},join(dir,'missing.token')),/PROXY_TOKEN_TOO_SHORT/);
  }finally{statMock?.mock.restore();syncBuiltinESMExports();rmSync(dir,{recursive:true,force:true});}
 });
 
-function settings(allowWrites:boolean,rateLimitMax=120):ServerConfig{
- return {listenHost:'127.0.0.1',port:1901,allowWrites,allowedHosts:['127.0.0.1','localhost'],rateLimitMax,rateLimitWindowMs:60_000,timeZone:'Europe/Brussels',dayStartHour:4,changeLogPath:'data/changes/changes.jsonl',changeLogMaxBytes:1024*1024};
+function settings(allowWrites:boolean,rateLimitAddressMax=60):ServerConfig{
+ return {listenHost:'127.0.0.1',port:1901,allowWrites,allowedHosts:['127.0.0.1','localhost'],rateLimitMax:120,rateLimitWindowMs:60_000,rateLimitAddressMax,authFailureMax:10,authBlockMs:900_000,allowedOrigins:[],timeZone:'Europe/Brussels',dayStartHour:4,changeLogPath:'data/changes/changes.jsonl',changeLogMaxBytes:1024*1024};
 }
 
-async function listen(allowWrites:boolean,rateLimitMax=120){
+async function listen(allowWrites:boolean,rateLimitAddressMax=60){
  let writes=0;
  const root=mkdtempSync(join(tmpdir(),'sp-http-'));
  const account=parseAccounts({accounts:[{id:'owner',credentialsPath:'unused.json',dataDir:'data'}]},root)[0];
  const runtime=(()=>({sync:{current:async()=>{throw new Error('SYNC_CALLED');},invalidate(){}},writer:async()=>{writes++;throw new Error('WRITER_CALLED');}})) as unknown as ()=>Runtime;
- const server=createHttpServer({settings:settings(allowWrites,rateLimitMax),accessKey:KEY,account,runtime});
+ const server=createHttpServer({settings:settings(allowWrites,rateLimitAddressMax),clients:staticClients([defaultClient(KEY)]),account,runtime});
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',()=>resolve()));
  const address=server.address();
  if(!address||typeof address==='string')throw new Error('no port');
@@ -125,7 +129,7 @@ test('write tools are callable only when the opt-in flag is set',async()=>{
  }finally{live.close();}
 });
 
-test('repeated callers are rate limited',async()=>{
+test('repeated unauthenticated callers are rate limited by address',async()=>{
  const live=await listen(false,2);
  try{
   assert.equal((await post(live.port,initialize)).status,401);

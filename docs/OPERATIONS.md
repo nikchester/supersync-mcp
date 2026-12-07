@@ -1,6 +1,6 @@
 # Operations and limits
 
-One process, one access key, one SuperSync account. Do not point two replicas at the same `data/` directory. When you switch to a different SuperSync account, use a new data directory.
+One process, one SuperSync account, one key per client. Do not point two replicas at the same `data/` directory. When you switch to a different SuperSync account, use a new data directory.
 
 `data/operations.sqlite` stores the encrypted operation log, the download cursor, the sync clock, the client id, and the outbox. The outbox holds the encrypted upload body, the request id, an HMAC of the arguments, the task id, and the result.
 
@@ -25,7 +25,7 @@ To roll back the service, restore the matching source, `dist/`, and dependency v
 
 ## Stopping and credentials
 
-`docker compose stop mcp` stops the service. The access key has no expiry. To revoke it, replace `secrets/access.key`, recreate the container, and update every client. There is no separate write role: `MCP_ALLOW_WRITES` is read at startup.
+`docker compose stop mcp` stops the service. Keys have no expiry. With `secrets/clients.json`, revoke one client with `enabled:false` or by removing its entry; the server picks up the change within 5 seconds without a restart. With only `secrets/access.key`, replace that file, recreate the container, and update every client. `MCP_ALLOW_WRITES` is read at startup; per-client `write` is reloaded with the file. A client gets write tools only when both are on.
 
 This service does not call SuperSync replace-token, because that revokes other devices too. Rotate the SuperSync access token with the official client, then update `secrets/supersync.json`.
 
