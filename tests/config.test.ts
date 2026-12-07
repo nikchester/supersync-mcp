@@ -12,6 +12,15 @@ test('server config defaults to a local read-only listener and rejects unsafe va
  assert.equal(config.changeLogPath,'data/changes/changes.jsonl');
  assert.equal(config.changeLogMaxBytes,1024*1024);
  assert.deepEqual(config.allowedHosts,['127.0.0.1','localhost']);
+ assert.equal(config.rateLimitMax,120);
+ assert.equal(config.rateLimitAddressMax,60);
+ assert.equal(config.authFailureMax,10);
+ assert.equal(config.authBlockMs,15*60_000);
+ assert.deepEqual(config.allowedOrigins,[]);
+ assert.deepEqual(loadServerConfig({ALLOWED_ORIGINS:' https://claude.ai, https://chatgpt.com '}).allowedOrigins,['https://claude.ai','https://chatgpt.com']);
+ assert.throws(()=>loadServerConfig({ALLOWED_ORIGINS:'https://claude.ai/'}),/SERVER_CONFIG_INVALID/);
+ assert.throws(()=>loadServerConfig({ALLOWED_ORIGINS:'claude.ai'}),/SERVER_CONFIG_INVALID/);
+ assert.throws(()=>loadServerConfig({AUTH_FAILURE_MAX:'0'}),/SERVER_CONFIG_INVALID/);
  const custom=loadServerConfig({LISTEN_HOST:'10.1.2.3',PORT:'1902',MCP_ALLOW_WRITES:'true',TZ:'UTC',ALLOWED_HOSTS:'tasks.internal'});
  assert.equal(custom.listenHost,'10.1.2.3');
  assert.equal(custom.port,1902);

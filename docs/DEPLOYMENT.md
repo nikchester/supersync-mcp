@@ -1,6 +1,6 @@
 # Deployment
 
-Run the service with Docker Compose. Authentication is a static bearer access key, not an identity provider. There is no issuer, audience, or client-role configuration.
+Run the service with Docker Compose. Authentication is a static bearer key per client, not an identity provider. There is no issuer, audience, or login flow.
 
 Follow [SETUP.md](../SETUP.md) for the key file, the listen address and port, and how a client connects.
 
@@ -11,3 +11,75 @@ The process listens on `LISTEN_HOST`:`PORT` inside the container (default `0.0.0
 An optional same-host proxy is sketched in [examples/nginx.conf](../examples/nginx.conf). The `Host` header it forwards must be listed in `ALLOWED_HOSTS`.
 
 To publish the loopback listener through a Cloudflare Tunnel, keep `MCP_BIND_ADDRESS=127.0.0.1`, add the public hostname (for example `mcp.example.com`) to `ALLOWED_HOSTS`, and send `CF-Access-Client-Id`, `CF-Access-Client-Secret`, and `Authorization: Bearer <key>`. The steps are in the README. The Access service token does not replace the bearer key.
+
+## Client keys
+
+`secrets/clients.json` (mode `0600`, path set by `MCP_CLIENTS_FILE`) gives each client its own key. The file stores the SHA-256 of each key, not the key:
+
+```json
+{"clients":[{"id":"paperclip","keySha256":"<64 hex chars>","write":false,"enabled":true}]}
+```
+
+- `id`: 1 to 64 characters from `A-Z a-z 0-9 _ -`. It appears in the request log.
+- `keySha256`: SHA-256 of the key, hex. Ids and hashes must be unique.
+- `write`: default `false`. Write tools are registered for this client only when `MCP_ALLOW_WRITES=true` **and** `write` is `true`. Other clients do not see write tools in `tools/list`.
+- `enabled`: default `true`. `false` refuses the key with `401`.
+
+Create a key and its entry:
+
+```sh
+key="$(openssl rand -base64 32)"
+printf %s "$key" | sha256sum | cut -d' ' -f1   # keySha256 for clients.json
+printf '%s\n' "$key"                           # give this to the client
+```
+
+Use a random key of at least 32 bytes, as above; the server cannot check the length of a key it only knows by hash. Hash the key without a trailing newline. The server does not need the key itself, so do not keep it under `secrets/`. Every entry is compared in constant time on each request.
+
+The server checks the file's inode, size, mode, mtime, and ctime at most every 5 seconds and reloads it when one changes, so a `chmod` alone is also noticed. Adding a client, revoking one (`enabled:false` or removing the entry), or changing `write` needs no restart and does not repeat the startup replay. Replace the file atomically (write a temporary file in `secrets/`, then rename it). Compose mounts the whole `secrets/` directory for this reason: a bind mount of the single file would keep showing the old inode.
+
+A file that is unreadable, readable by group or other, or invalid at startup stops the process. If it becomes invalid later, every key is refused until it is fixed, and the log shows `clients_reload_failed` with the reason. A broken edit cannot leave a revoked key working.
+
+Without `secrets/clients.json`, the server uses `secrets/access.key` (or `ACCESS_KEY`) as one client named `default`. Its writes follow `MCP_ALLOW_WRITES` alone, as before. While `clients.json` exists, `access.key` is ignored without a warning: add its client to `clients.json` before creating the file.
+
+## Limits
+
+| Setting | Default | Counts |
+|---|---|---|
+| `RATE_LIMIT_MAX` | `120` | Requests per authenticated client id per window. |
+| `RATE_LIMIT_ADDRESS_MAX` | `60` | Requests without a valid key (missing or wrong key, wrong `Host` or `Origin`, wrong method) per client address per window. |
+| `AUTH_FAILURE_MAX` | `10` | Wrong keys per client address per window. Reaching it blocks that address for `AUTH_BLOCK_MS`. |
+| `AUTH_BLOCK_MS` | `900000` (15 min) | Length of that block. Every request from a blocked address gets `429`, including a valid key. |
+| `RATE_LIMIT_WINDOW_MS` | `60000` | Window for the three counters. |
+
+A refused request gets `429` with `Retry-After`.
+
+The client address is the TCP peer. Behind a reverse proxy every client has the proxy's address, so the address counters and the wrong-key block are shared. One client with a wrong key can then block the others behind the same proxy for `AUTH_BLOCK_MS`.
+
+### Trusted proxy
+
+To count by the real address, the proxy sets `X-Forwarded-For` and a shared secret in `X-SuperSync-Proxy`. Put the secret (at least 32 bytes) in `secrets/proxy.token`, mode `0600` (or `PROXY_TOKEN` when the file is absent). The server uses the last `X-Forwarded-For` entry only when `X-SuperSync-Proxy` matches. Otherwise it ignores the header, so a client cannot choose its own address. Without a proxy token, `X-Forwarded-For` is never used. Caddy example:
+
+```caddy
+reverse_proxy 127.0.0.1:1901 {
+    header_up X-Forwarded-For {remote_host}
+    header_up X-SuperSync-Proxy {env.SUPERSYNC_PROXY_TOKEN}
+}
+```
+
+`header_up` replaces any `X-Forwarded-For` the client sent.
+
+## Origin
+
+A request that carries an `Origin` header outside `ALLOWED_ORIGINS` gets `403` (`forbidden_origin`), as the MCP Streamable HTTP transport requires. `ALLOWED_ORIGINS` is a comma-separated list of exact origins such as `https://claude.ai`, with no path or trailing slash. The default is empty, which refuses every browser origin. Requests without `Origin`, which is what CLI and server-side clients send, are not affected.
+
+## Log
+
+Each authenticated request writes one line:
+
+```json
+{"event":"mcp_request","clientId":"paperclip","method":"tools/call","tool":"get_task","status":200,"ms":41}
+```
+
+`method` is the JSON-RPC method (`initialize`, `tools/list`, `tools/call`, `notifications/initialized`, `ping`, `batch`, or `other`). `tool` is set for `tools/call`. Refused requests write `auth_rejected` (`missing`, `mismatch`, or `disabled`) or `request_rejected` (`forbidden_host`, `forbidden_origin`, `method_not_allowed`, `rate_limited`). The start of a wrong-key block writes `auth_blocked` with the address. Reloads write `clients_loaded` with counts only.
+
+The log never contains keys, key hashes, tool arguments, results, or task content. A test checks this.

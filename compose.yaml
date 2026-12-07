@@ -23,9 +23,15 @@ services:
       PORT: "${PORT:-1901}"
       MCP_ALLOW_WRITES: "${MCP_ALLOW_WRITES:-false}"
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-127.0.0.1,localhost}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
       ACCESS_KEY_FILE: /workspace/secrets/access.key
+      MCP_CLIENTS_FILE: /workspace/secrets/clients.json
+      PROXY_TOKEN_FILE: /workspace/secrets/proxy.token
       RATE_LIMIT_MAX: "${RATE_LIMIT_MAX:-120}"
+      RATE_LIMIT_ADDRESS_MAX: "${RATE_LIMIT_ADDRESS_MAX:-60}"
       RATE_LIMIT_WINDOW_MS: "${RATE_LIMIT_WINDOW_MS:-60000}"
+      AUTH_FAILURE_MAX: "${AUTH_FAILURE_MAX:-10}"
+      AUTH_BLOCK_MS: "${AUTH_BLOCK_MS:-900000}"
       TZ: "${TZ:-Europe/Brussels}"
       DAY_START_HOUR: "${DAY_START_HOUR:-4}"
       CHANGE_LOG_PATH: "${CHANGE_LOG_PATH:-data/changes/changes.jsonl}"
@@ -43,9 +49,9 @@ services:
       - ./node_modules:/workspace/node_modules:ro
       - ./package.json:/workspace/package.json:ro
       - ./tsconfig.json:/workspace/tsconfig.json:ro
-      - ./secrets/supersync.json:/workspace/secrets/supersync.json:ro
-      - ./secrets/accounts.json:/workspace/secrets/accounts.json:ro
-      - ./secrets/access.key:/workspace/secrets/access.key:ro
+      # The whole directory, so optional files (clients.json, proxy.token) can
+      # be absent and an atomic replace of clients.json is seen without a restart.
+      - ./secrets:/workspace/secrets:ro
       - ./data:/workspace/data
     read_only: true
     tmpfs:
