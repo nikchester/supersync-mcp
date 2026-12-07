@@ -28,5 +28,10 @@ export function createRateLimiter(max:number,windowMs:number,options:{blockMs?:n
   hit(key);
   return {ok:true as const,retryAfter:0};
  }
- return {blocked,hit,take};
+ // Events left before the limit in the current window.
+ function remaining(key:string){
+  const bucket=buckets.get(key);
+  return !bucket||now()>=bucket.reset?max:Math.max(0,max-bucket.count);
+ }
+ return {blocked,hit,take,remaining};
 }

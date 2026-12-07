@@ -9,6 +9,7 @@ import type {createSync} from './sync.js';
 import type {createWriter} from './write.js';
 import {allowedHostHeaders,hostAllowed} from './hosts.js';
 import {createRateLimiter} from './rate-limit.js';
+import type {OAuth} from './oauth.js';
 export type Runtime={sync:ReturnType<typeof createSync>;writer:ReturnType<typeof createWriter>};
 export type HttpOptions={
  settings:ServerConfig;
@@ -17,6 +18,8 @@ export type HttpOptions={
  runtime:(account:Account)=>Runtime;
  // Shared secret from a trusted proxy. Without it X-Forwarded-For is ignored.
  proxyToken?:string;
+ // OAuth 2.1 endpoints and tokens, when PUBLIC_URL is set.
+ oauth?:OAuth|null;
  now?:()=>number;
 };
 function send(res:ServerResponse,status:number,data:unknown,headers:Record<string,string>={}){
@@ -48,7 +51,7 @@ function describe(body:unknown){
  return {method:['initialize','tools/list','notifications/initialized','ping'].includes(String(method))?String(method):'other'};
 }
 export function createHttpServer(options:HttpOptions){
- const {settings,clients,account,runtime,proxyToken}=options;
+ const {settings,clients,account,runtime,proxyToken}=options,oauth=options.oauth??null;
  const now=options.now??Date.now;
  // Unauthenticated requests are counted per address, authenticated ones per
  // client, and wrong keys per address with a longer block.
@@ -60,7 +63,8 @@ export function createHttpServer(options:HttpOptions){
   const started=now();
   const path=(req.url??'').split('?')[0];
   if(path==='/healthz'&&req.method==='GET')return send(res,200,{status:'ok'});
-  if(path!=='/mcp')return send(res,404,{error:'not_found'});
+  const oauthRoute=oauth?.routes(path)??false;
+  if(path!=='/mcp'&&!oauthRoute)return send(res,404,{error:'not_found'});
   const address=clientAddress(req,proxyToken);
   const limited=(retryAfter:number,clientId?:string)=>{
    console.warn(JSON.stringify({event:'request_rejected',reason:'rate_limited',...(clientId?{clientId}:{}),status:429}));
@@ -76,19 +80,33 @@ export function createHttpServer(options:HttpOptions){
   const port=req.socket.localPort??settings.port;
   const allowed=allowedHostHeaders(settings.allowedHosts,port);
   if(!hostAllowed(req.headers.host,allowed))return reject(403,'forbidden_host');
+  if(oauth&&oauthRoute){
+   // Every OAuth request is unauthenticated, so each one counts for the address.
+   // A wrong code or refresh token also counts as a wrong key.
+   addresses.hit(address);
+   const failed=()=>{if(failures.hit(address))console.warn(JSON.stringify({event:'auth_blocked',address,seconds:Math.round(settings.authBlockMs/1000)}));};
+   try{if(!(await oauth.handle(req,res,path,failed)))send(res,404,{error:'not_found'});}
+   catch{send(res,500,{error:'oauth_failed'});}
+   return;
+  }
   const origin=req.headers.origin;
   if(origin!==undefined&&!origins.has(origin))return reject(403,'forbidden_origin');
   if(req.method!=='POST'){res.setHeader('Allow','POST');return reject(405,'method_not_allowed');}
+  // With OAuth on, a 401 points the client at the resource metadata (RFC 9728).
+  const challenge=(invalid:boolean)=>({'WWW-Authenticate':oauth?oauth.challenge(invalid):'Bearer'});
   const header=req.headers.authorization;
   if(!header?.startsWith('Bearer ')){
    console.warn(JSON.stringify({event:'auth_rejected',reason:'missing'}));
-   return reject(401,'unauthorized',{'WWW-Authenticate':'Bearer'});
+   return reject(401,'unauthorized',challenge(false));
   }
-  const matched=clients.match(header.slice('Bearer '.length));
+  // Static keys first, then OAuth access tokens.
+  const presented=header.slice('Bearer '.length);
+  let matched:{ok:true;client:{id:string;write:boolean}}|{ok:false;reason:string}=clients.match(presented);
+  if(!matched.ok&&matched.reason==='mismatch'&&oauth){try{matched=oauth.verify(presented);}catch{return send(res,500,{error:'auth_failed'});}}
   if(!matched.ok){
    console.warn(JSON.stringify({event:'auth_rejected',reason:matched.reason}));
    if(failures.hit(address))console.warn(JSON.stringify({event:'auth_blocked',address,seconds:Math.round(settings.authBlockMs/1000)}));
-   return reject(401,'unauthorized',{'WWW-Authenticate':'Bearer'});
+   return reject(401,'unauthorized',challenge(true));
   }
   const client=matched.client;
   const budget=perClient.take(client.id);

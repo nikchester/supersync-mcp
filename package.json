@@ -8,7 +8,9 @@
     "test": "tsx --test tests/*.test.ts",
     "probe": "tsx src/probe.ts",
     "setup": "node scripts/fetch-upstream.mjs",
-    "build": "node build-official.mjs"
+    "build": "node build-official.mjs",
+    "owner-password": "tsx src/owner-password.ts",
+    "oauth-admin": "tsx src/oauth-admin.ts"
   },
   "dependencies": {
     "@angular/compiler": "21.2.22",
