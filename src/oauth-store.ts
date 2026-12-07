@@ -9,7 +9,7 @@ export const REFRESH_TTL_MS=30*24*60*60_000;
 export const CODE_TTL_MS=5*60_000;
 // Registrations that never got a token are dropped after a day.
 const UNUSED_CLIENT_TTL_MS=24*60*60_000;
-const MAX_UNUSED_CLIENTS=100;
+export const MAX_UNUSED_CLIENTS=100;
 export type OAuthClient={clientId:string;id:string;name:string;redirectUris:string[];kind:'dcr'|'cimd';write:boolean;enabled:boolean;createdAt:number;usedAt:number|null};
 export type CodeGrant={clientId:string;redirectUri:string;challenge:string;scope:string};
 export type TokenPair={accessToken:string;refreshToken:string;expiresIn:number};
@@ -54,8 +54,11 @@ export function openOAuthStore(path:string,options:{now?:()=>number}={}){
   listClients(){return db.prepare('SELECT * FROM clients ORDER BY created_at').all().map(row);},
   registerClient(name:string,redirectUris:string[]){
    prune();
+   // A flood of registrations pushes out the oldest unused ones instead of
+   // locking registration. One that already holds a code goes last, so a
+   // sign-in that is being finished survives a short burst.
    const unused=db.prepare("SELECT COUNT(*) AS n FROM clients WHERE kind='dcr' AND used_at IS NULL").get() as {n:number};
-   if(unused.n>=MAX_UNUSED_CLIENTS)throw new Error('OAUTH_TOO_MANY_CLIENTS');
+   if(unused.n>=MAX_UNUSED_CLIENTS)db.prepare("DELETE FROM clients WHERE client_id IN (SELECT client_id FROM clients WHERE kind='dcr' AND used_at IS NULL ORDER BY EXISTS(SELECT 1 FROM codes WHERE codes.client_id=clients.client_id),created_at,rowid LIMIT ?)").run(unused.n-MAX_UNUSED_CLIENTS+1);
    const clientId=randomBytes(18).toString('base64url');
    db.prepare("INSERT INTO clients(client_id,id,name,redirect_uris,kind,created_at) VALUES(?,?,?,?,'dcr',?)").run(clientId,registryId(clientId),name,JSON.stringify(redirectUris),now());
    return getClient(clientId)!;

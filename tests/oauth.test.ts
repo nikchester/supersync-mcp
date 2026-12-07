@@ -4,13 +4,14 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {request as httpRequest} from 'node:http';
+import {createServer as createTcpServer} from 'node:net';
 import {createHash,randomBytes} from 'node:crypto';
 import type {ServerConfig} from '../src/config.js';
 import {parseAccounts} from '../src/accounts.js';
 import {createHttpServer,type Runtime} from '../src/http.js';
 import {parseClients,staticClients} from '../src/clients.js';
-import {createOAuth,hashPassword,loadOAuthConfig,publicAddress,redirectAllowed,DEFAULT_REDIRECT_URIS,type OAuthConfig} from '../src/oauth.js';
-import {openOAuthStore,registryId} from '../src/oauth-store.js';
+import {createOAuth,fetchMetadataDocument,hashPassword,loadOAuthConfig,publicAddress,publicLookup,redirectAllowed,DEFAULT_REDIRECT_URIS,type OAuthConfig} from '../src/oauth.js';
+import {MAX_UNUSED_CLIENTS,openOAuthStore,registryId} from '../src/oauth-store.js';
 
 const PASSWORD='correct horse battery staple';
 const STATIC='static-key-0123456789abcdef-0123456789';
@@ -108,7 +109,34 @@ test('redirect allow list: exact, path prefix, and loopback with any port',()=>{
 
 test('metadata documents are fetched only from public addresses',()=>{
  for(const address of ['8.8.8.8','160.79.104.10','2606:4700::1111'])assert.equal(publicAddress(address),true,address);
- for(const address of ['127.0.0.1','10.1.2.3','172.16.0.1','192.168.1.1','169.254.169.254','100.64.0.1','0.0.0.0','::1','::','fd00::1','fe80::1','::ffff:127.0.0.1','::ffff:10.0.0.1','not-an-ip'])assert.equal(publicAddress(address),false,address);
+ for(const address of ['127.0.0.1','10.1.2.3','172.16.0.1','192.168.1.1','169.254.169.254','100.64.0.1','0.0.0.0','::1','::','fd00::1','fe80::1','::ffff:127.0.0.1','::ffff:10.0.0.1','::ffff:7f00:1','::127.0.0.1','::a00:1','::8.8.8.8','fec0::1','feff::1','not-an-ip'])assert.equal(publicAddress(address),false,address);
+});
+
+test('the DNS lookup drops private answers and refuses when none is left',async()=>{
+ const answers:Record<string,{address:string;family:number}[]>={
+  mixed:[{address:'10.0.0.5',family:4},{address:'8.8.8.8',family:4},{address:'::1',family:6}],
+  private:[{address:'127.0.0.1',family:4},{address:'::ffff:169.254.169.254',family:6},{address:'fec0::1',family:6}],
+ };
+ const lookup=publicLookup((host,_options,callback)=>host in answers?callback(null,answers[host]):callback(Object.assign(new Error('ENOTFOUND'),{code:'ENOTFOUND'}),[]));
+ const run=(host:string,options:object)=>new Promise<unknown[]>(resolve=>lookup(host,options,(...args:unknown[])=>resolve(args)));
+ assert.deepEqual(await run('mixed',{}),[null,'8.8.8.8',4]);
+ assert.deepEqual(await run('mixed',{all:true}),[null,[{address:'8.8.8.8',family:4}]]);
+ const [refused]=await run('private',{all:true}) as [NodeJS.ErrnoException];
+ assert.equal(refused.message,'METADATA_ADDRESS_PRIVATE');assert.equal(refused.code,'EACCES');
+ assert.equal((await run('missing',{}) as [Error])[0].message,'ENOTFOUND');
+});
+
+test('a metadata fetch has a deadline as well as an idle timeout',async()=>{
+ // Accepts the connection and never answers, so the TLS handshake waits for a timer.
+ const server=createTcpServer(()=>{});
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',()=>resolve()));
+ const port=(server.address() as {port:number}).port;
+ const toServer=(_host:string,options:any,callback:(...args:any[])=>void)=>options?.all?callback(null,[{address:'127.0.0.1',family:4}]):callback(null,'127.0.0.1',4);
+ const started=Date.now();
+ try{
+  await assert.rejects(fetchMetadataDocument(`https://metadata.example.test:${port}/client`,{idleMs:60_000,deadlineMs:200,lookup:toServer}),/METADATA_TIMEOUT/);
+  assert.ok(Date.now()-started<5000,'the deadline fired, not the idle timeout');
+ }finally{server.close();}
 });
 
 test('discovery documents follow RFC 9728 and RFC 8414',async()=>{
@@ -303,6 +331,115 @@ test('five wrong passwords lock sign-in for 15 minutes',async()=>{
   const open=await call(live,'POST','/oauth/authorize',{form:{request:id,password:PASSWORD,action:'approve'}});
   assert.equal(open.status,303);assert.ok(new URL(String(open.headers.location)).searchParams.get('code'));
   assert.equal(log.lines.some(line=>line.includes('"oauth_login_failed"')&&line.includes('"locked":true')),true);
+ }finally{log.restore();live.close();}
+});
+
+test('parallel passwords are checked one at a time and only checked ones count',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const clientId=(await register(live,[CLAUDE])).json.client_id;
+  const {challenge}=pkce();
+  const id=requestId(await call(live,'GET',authorizeUrl({client_id:clientId,redirect_uri:CLAUDE,code_challenge:challenge})));
+  const replies=await Promise.all([1,2,3,4].map(i=>call(live,'POST','/oauth/authorize',{form:{request:id,password:'guess-'+i,action:'approve'}})));
+  const busy=replies.filter(reply=>reply.status===429);
+  const checked=replies.filter(reply=>reply.status===401);
+  assert.ok(busy.length>=1,'a guess sent while another is checked is refused');
+  assert.equal(busy.length+checked.length,4);
+  for(const reply of busy)assert.match(reply.text,/Another sign-in is being checked/);
+  const after=await call(live,'POST','/oauth/authorize',{form:{request:id,password:'guess-5',action:'approve'}});
+  assert.equal(after.status,401);
+  assert.match(after.text,new RegExp(`${5-checked.length-1} attempts left`),'busy replies did not count');
+ }finally{log.restore();live.close();}
+});
+
+test('the consent form accepts its own origin, a hidden one, or none, and nothing else',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const clientId=(await register(live,[CLAUDE])).json.client_id;
+  for(const origin of [ISSUER,'null',undefined]){
+   const {challenge}=pkce();
+   const id=requestId(await call(live,'GET',authorizeUrl({client_id:clientId,redirect_uri:CLAUDE,code_challenge:challenge})));
+   for(const foreign of ['https://evil.example',ISSUER+'.evil.example','http://sp-mcp.example.test']){
+    const refused=await call(live,'POST','/oauth/authorize',{form:{request:id,password:PASSWORD,action:'approve'},headers:{Origin:foreign}});
+    assert.equal(refused.status,403,foreign);assert.equal(refused.headers.location,undefined);
+   }
+   const approved=await call(live,'POST','/oauth/authorize',{form:{request:id,password:PASSWORD,action:'approve'},headers:origin?{Origin:origin}:{}});
+   assert.equal(approved.status,303,String(origin));
+   assert.ok(new URL(String(approved.headers.location)).searchParams.get('code'),'a refused post left the request usable');
+  }
+  assert.equal(log.lines.some(line=>line.includes('"oauth_login_failed"')),false,'a refused post is not a password attempt');
+ }finally{log.restore();live.close();}
+});
+
+test('the consent page cannot be framed, cached, or sniffed and posts only home or to the app',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const clientId=(await register(live,[CLAUDE])).json.client_id;
+  const page=await call(live,'GET',authorizeUrl({client_id:clientId,redirect_uri:CLAUDE,code_challenge:pkce().challenge}));
+  assert.equal(page.status,200);
+  assert.equal(page.headers['content-security-policy'],"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai; frame-ancestors 'none'; base-uri 'none'");
+  assert.equal(page.headers['x-frame-options'],'DENY');
+  assert.equal(page.headers['x-content-type-options'],'nosniff');
+  assert.equal(page.headers['referrer-policy'],'no-referrer');
+  assert.equal(page.headers['cache-control'],'no-store');
+  assert.equal(page.headers['content-type'],'text/html; charset=utf-8');
+  assert.match(page.text,/<form method="post" action="\/oauth\/authorize">/);
+  assert.match(page.text,/read-only access/);
+ }finally{log.restore();live.close();}
+});
+
+test('a full registration table pushes out the oldest unused client, keeping one with a code',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const first=live.store.registerClient('first',[CLAUDE]);
+  const second=live.store.registerClient('second',[CLAUDE]);
+  for(let i=2;i<MAX_UNUSED_CLIENTS;i++)live.store.registerClient('filler',[CLAUDE]);
+  live.store.createCode({clientId:first.clientId,redirectUri:CLAUDE,challenge:pkce().challenge,scope:'mcp'});
+  const created=await register(live,[CLAUDE]);
+  assert.equal(created.status,201,created.text);
+  assert.ok(live.store.getClient(first.clientId),'a client in the middle of a sign-in stays');
+  assert.equal(live.store.getClient(second.clientId),null,'the oldest without a code goes');
+  assert.equal(live.store.listClients().length,MAX_UNUSED_CLIENTS);
+  // A client that got a token is no longer unused and is never pushed out.
+  const {tokens}=await login(live,created.json.client_id,CLAUDE);
+  for(let i=0;i<MAX_UNUSED_CLIENTS;i++)assert.equal((await register(live,[CLAUDE])).status,201);
+  assert.equal((await tools(live,tokens.access_token)).status,200);
+ }finally{log.restore();live.close();}
+});
+
+test('a registration pushed out while the form is open gets no code and no metadata row',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const clientId=(await register(live,[CLAUDE])).json.client_id;
+  const id=requestId(await call(live,'GET',authorizeUrl({client_id:clientId,redirect_uri:CLAUDE,code_challenge:pkce().challenge})));
+  assert.equal(live.store.removeClient(registryId(clientId)),true);
+  const approved=await call(live,'POST','/oauth/authorize',{form:{request:id,password:PASSWORD,action:'approve'}});
+  assert.equal(approved.status,303);
+  const location=new URL(String(approved.headers.location));
+  assert.equal(location.searchParams.get('error'),'access_denied');assert.equal(location.searchParams.get('code'),null);
+  assert.equal(live.store.getClient(clientId),null);
+  assert.equal(log.lines.some(line=>line.includes('"client_missing"')),true);
+ }finally{log.restore();live.close();}
+});
+
+test('a flood of authorize requests does not drop the form the owner is typing in',async()=>{
+ const live=await listen();
+ const log=quiet();
+ try{
+  const clientId=(await register(live,[CLAUDE])).json.client_id;
+  const open=()=>call(live,'GET',authorizeUrl({client_id:clientId,redirect_uri:CLAUDE,code_challenge:pkce().challenge})).then(requestId);
+  const owner=await open();
+  assert.equal((await call(live,'POST','/oauth/authorize',{form:{request:owner,password:'typo',action:'approve'}})).status,401);
+  const untouched=await open();
+  for(let i=0;i<100;i++)await open();
+  assert.equal((await call(live,'POST','/oauth/authorize',{form:{request:untouched,password:PASSWORD,action:'approve'}})).status,400,'an untouched request is pushed out first');
+  const approved=await call(live,'POST','/oauth/authorize',{form:{request:owner,password:PASSWORD,action:'approve'}});
+  assert.equal(approved.status,303);assert.ok(new URL(String(approved.headers.location)).searchParams.get('code'));
  }finally{log.restore();live.close();}
 });
 
