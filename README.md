@@ -4,7 +4,7 @@ A Docker bridge for one encrypted [Super Productivity](https://super-productivit
 
 This tree adapts the MIT-licensed project [yamichi77/supersync-mcp](https://github.com/yamichi77/supersync-mcp) at commit `6eec7c2c69e3741c11745b8a8dd34ca063d78f43`. That commit is recorded in [docs/bridge-upstream.json](docs/bridge-upstream.json). The MIT notice is [LICENSE](LICENSE). Third-party Super Productivity code is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-One process serves one SuperSync account. Each client has its own revocable bearer key, listed by hash in `secrets/clients.json`; without that file the single `secrets/access.key` is used. Reads are available by default. Write tools are registered only when `MCP_ALLOW_WRITES=true` and the client has `write:true`.
+One process serves one SuperSync account. Each client has its own revocable bearer key, listed by hash in `secrets/clients.json`; without that file the single `secrets/access.key` is used. Clients that cannot send a key, such as ChatGPT, can sign in through the built-in OAuth 2.1 server when `PUBLIC_URL` is set; the owner approves each one with a password. Reads are available by default. Write tools are registered only when `MCP_ALLOW_WRITES=true` and the client has `write:true`.
 
 ## Tools
 
@@ -113,6 +113,10 @@ docker compose up -d mcp
 | `RATE_LIMIT_MAX`, `RATE_LIMIT_WINDOW_MS` | Per-client limit after a valid key. Default 120 requests per 60 seconds. |
 | `RATE_LIMIT_ADDRESS_MAX` | Per-address limit for requests without a valid key. Default 60 per window. |
 | `AUTH_FAILURE_MAX`, `AUTH_BLOCK_MS` | Wrong keys from one address per window before that address is blocked, and for how long. Default 10, then 15 minutes. |
+| `PUBLIC_URL` | Public `https` origin, such as `https://mcp.example.com`. Turns on OAuth 2.1 sign-in and is added to `ALLOWED_HOSTS`. Default empty: OAuth off. See [OAuth](#oauth). |
+| `OWNER_PASSWORD_FILE` | scrypt hash of the owner password for the OAuth consent page. Default `secrets/owner-password.scrypt`, mode `0600`. Required when `PUBLIC_URL` is set. |
+| `OAUTH_DB_PATH` | OAuth clients and token hashes. Default `data/oauth.sqlite`. |
+| `OAUTH_REDIRECT_URIS` | Replaces the redirect URI allow list, comma-separated. Default: claude.ai, chatgpt.com, and loopback `/callback`. |
 | `secrets/clients.json` | Client ids, SHA-256 of each key, `write`, `enabled`. Mode `0600`. Reloaded without a restart. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#client-keys). |
 | `secrets/access.key` | Single bearer key used as client `default` when `clients.json` is absent. Mode `0600`. A trailing newline is ignored. `ACCESS_KEY` is accepted when the file is absent. |
 | `secrets/proxy.token` | Optional shared secret of a trusted reverse proxy. Only with it is `X-Forwarded-For` used for limits. |
@@ -140,6 +144,16 @@ Accept: application/json, text/event-stream
 A wrong, missing, or disabled key returns `401`. A `Host` value outside `ALLOWED_HOSTS` or an `Origin` outside `ALLOWED_ORIGINS` returns `403`. Too many requests from one client, too many unauthenticated requests from one address, or repeated wrong keys from one address return `429`. A proxy on this machine presents its clients as `127.0.0.1`, so they share the address counters unless it is set up as a trusted proxy. Details are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 With writes left off, `tools/list` returns the 15 read tools, including `list_changes`. Set `MCP_ALLOW_WRITES=true`, recreate the container, and give the client `write:true` in `secrets/clients.json` to register the write tools for that client.
+
+## OAuth
+
+ChatGPT cannot send a custom key. With `PUBLIC_URL` set, the bridge is also an OAuth 2.1 authorization server for its one owner, and any MCP client that supports OAuth (claude.ai, Claude Code, Codex, ChatGPT) can connect with only the URL `https://<your host>/mcp`.
+
+1. Create the owner password hash: `umask 077; npm run --silent owner-password > secrets/owner-password.scrypt` (asks twice, at least 12 characters).
+2. Set `PUBLIC_URL=https://<your host>` and recreate the container. The proxy in front must pass `/mcp`, `/.well-known/oauth-*`, and `/oauth/*`.
+3. Add the connector in the client. A browser page asks for the owner password; after **Allow** the client gets a token.
+
+New clients are read-only. Tokens last 1 hour and refresh for 30 days. Static keys keep working next to OAuth. Revoke, list, or grant writes with `npm run oauth-admin -- list`. Details: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#oauth).
 
 ## Cloudflare Tunnel
 

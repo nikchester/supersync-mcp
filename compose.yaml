@@ -27,6 +27,9 @@ services:
       ACCESS_KEY_FILE: /workspace/secrets/access.key
       MCP_CLIENTS_FILE: /workspace/secrets/clients.json
       PROXY_TOKEN_FILE: /workspace/secrets/proxy.token
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      OWNER_PASSWORD_FILE: /workspace/secrets/owner-password.scrypt
+      OAUTH_DB_PATH: /workspace/data/oauth.sqlite
       RATE_LIMIT_MAX: "${RATE_LIMIT_MAX:-120}"
       RATE_LIMIT_ADDRESS_MAX: "${RATE_LIMIT_ADDRESS_MAX:-60}"
       RATE_LIMIT_WINDOW_MS: "${RATE_LIMIT_WINDOW_MS:-60000}"
